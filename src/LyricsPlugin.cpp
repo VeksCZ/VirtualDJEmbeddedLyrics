@@ -9,6 +9,8 @@
 #include "CrashGuard.hpp"
 #include "Diagnostics.hpp"
 #include "MasterDeckSelector.hpp"
+#include "PendingJobs.hpp"
+#include "SharedLine.hpp"
 #include "TextTexture.hpp"
 #include "VideoRenderer.hpp"
 #include "vdjVideo8.h"
@@ -25,6 +27,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <shellapi.h>
 
 #ifndef LRC_PLUGIN_VERSION
@@ -105,16 +108,21 @@ struct LiveEditBlock {
     volatile LONG offsetRevision;
     volatile LONG offsetMs;
     wchar_t offsetPath[2048];
+    SharedLineTable untimedLines;   // Next/Previous line, see SharedLine.hpp
 };
 LiveEditBlock* LiveEdit() {
     static LiveEditBlock* block = [] {
         const HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                                  sizeof(LiveEditBlock), L"Local\\LrcLyricsLiveEdit2");
+                                                  sizeof(LiveEditBlock), L"Local\\LrcLyricsLiveEdit3");
         return mapping ? static_cast<LiveEditBlock*>(
                              MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LiveEditBlock)))
                        : nullptr;
     }();
     return block;
+}
+SharedLineTable* SharedLines() {
+    auto* block = LiveEdit();
+    return block ? &block->untimedLines : nullptr;
 }
 std::filesystem::path LiveEditTextPath() {
     std::error_code error;
@@ -130,34 +138,22 @@ public:
     EmbeddedLyricsPlugin() { Diagnostics::AcquireCrashLogger(); }
     ~EmbeddedLyricsPlugin() override { Diagnostics::ReleaseCrashLogger(); }
     HRESULT VDJ_API OnLoad() override {
-        // One edit button: the song selected in the browser, else the playing one. (The old
-        // separate "Edit browsed" (11) and the Timing offset slider (14) are gone; Earlier/Later
-        // still nudge the hidden offset and Save offset makes it permanent.)
-        if (FAILED(DeclareParameterButton(&editTextButton_, 6,
-                "Edit or find lyrics: the song selected in the browser, otherwise the playing one",
-                "Edit lyrics")) ||
+        // VirtualDJ's effect panel shows the long name as the label and cuts it off, so both names
+        // are the same few words. Only what is pressed during a set is here; settings are in
+        // Advanced. Keep the order: keyboard shortcuts address buttons by position (README).
+        if (FAILED(DeclareParameterButton(&editTextButton_, 6, "Edit lyrics", "Edit lyrics")) ||
             FAILED(DeclareParameterButton(&nextLineButton_, 7, "Next line", "Next line")) ||
-            FAILED(DeclareParameterButton(&previousLineButton_, 8, "Previous line", "Previous")) ||
+            FAILED(DeclareParameterButton(&previousLineButton_, 8, "Previous line", "Previous line")) ||
             FAILED(DeclareParameterButton(&advancedButton_, 10, "Advanced", "Advanced")) ||
-            FAILED(DeclareParameterSwitch(&wholeLineHighlightParameter_, 12,
-                "Highlight whole active line", "Whole line", false)) ||
-            FAILED(DeclareParameterSlider(&countdownGapParameter_, 13,
-                "Countdown gap (3-10 seconds)", "Countdown gap", 2.0f / 7.0f)) ||
-            FAILED(DeclareParameterSwitch(&showHeadingParameter_, 15,
-                "Show track name and artist", "Show name", true)) ||
-            FAILED(DeclareParameterButton(&startHereButton_, 16,
-                   "Timed lyrics: move all lines so the first one starts now", "Start here")) ||
-            FAILED(DeclareParameterButton(&earlierButton_, 17,
-                   "Lyrics 0.1 s earlier (temporary; Save offset keeps it)", "Earlier 0.1s")) ||
-            FAILED(DeclareParameterButton(&laterButton_, 18,
-                   "Lyrics 0.1 s later (temporary; Save offset keeps it)", "Later 0.1s")) ||
-            FAILED(DeclareParameterButton(&saveOffsetButton_, 19,
-                   "Save the Earlier/Later shift into the MP3 tag (moves all timestamps)", "Save offset"))) return E_FAIL;
+            FAILED(DeclareParameterButton(&earlierButton_, 17, "Lyrics earlier", "Lyrics earlier")) ||
+            FAILED(DeclareParameterButton(&laterButton_, 18, "Lyrics later", "Lyrics later")) ||
+            FAILED(DeclareParameterButton(&saveOffsetButton_, 19, "Save timing", "Save timing"))) return E_FAIL;
         LoadAdvancedSettings();
         if (auto* block = LiveEdit()) {   // only edits from now on
             seenLiveEdit_ = block->revision;
             seenLiveOffset_ = block->offsetRevision;
         }
+        AdoptPendingWrites();
         Diagnostics::Info(L"Embedded Lyrics loaded");
         return S_OK;
     }
@@ -179,7 +175,12 @@ public:
         if (FAILED(GetStringInfo(command, pathBuffer, sizeof(pathBuffer))) || !pathBuffer[0]) return;
         const std::filesystem::path path{std::u8string(reinterpret_cast<const char8_t*>(pathBuffer))};
         currentDeck_ = deck;
+        SweepSharedLines(path, path != loadedPath_);
         if (path == loadedPath_ && !lyrics_.empty()) return;
+        // As in DrawFrame: a recording belongs to the track it was started on.
+        if (!loadedPath_.empty() && path != loadedPath_) recordTimingParameter_ = 0;
+        recordedTimes_.clear();
+        recordingNextLine_ = 0;
         loadedPath_ = path;
         LoadTrackHeading(deck);
         lyrics_ = LoadLyricsForTrack(path).document;
@@ -196,16 +197,22 @@ public:
         return S_OK;
     }
     HRESULT HandleParameter(int id) {
-        if ((id == 6 && editTextButton_) || (id == 16 && startHereButton_) ||
-            (id == 19 && saveOffsetButton_)) ResolveButtonTrack();
-        if (id == 7 && nextLineButton_) { AdvanceUntimedLine(); nextLineButton_ = 0; }
-        else if (id == 8 && previousLineButton_) {
-            if (!lyrics_.synchronized && activeLine_ > 0) BeginUntimedScroll(activeLine_ - 1);
-            previousLineButton_ = 0;
+        if ((id == 6 && editTextButton_) || (id == 19 && saveOffsetButton_)) ResolveButtonTrack();
+        if ((id == 7 && nextLineButton_) || (id == 8 && previousLineButton_)) {
+            // The render thread uses the same lyrics, and the instance that draws them may be
+            // another one: work on the playing track's shared line and publish the result.
+            std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
+            nextLineButton_ = previousLineButton_ = 0;
+            ResolveButtonTrack();
+            AdoptSharedLine(/*animate=*/false);
+            if (id == 7) AdvanceUntimedLine();
+            else if (!lyrics_.synchronized && activeLine_ > 0) BeginUntimedScroll(activeLine_ - 1);
+            PublishLine();
         } else if (id == 9) {
+            std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
             recordedTimes_.assign(lyrics_.lines.size(), -1);
             recordingNextLine_ = 0;
-            if (recordTimingParameter_ && !lyrics_.synchronized) activeLine_ = 0;
+            if (recordTimingParameter_ && !lyrics_.synchronized) { activeLine_ = 0; PublishLine(); }
         } else if (id == 6 && editTextButton_) {
             editTextButton_ = 0;
             char browserPath[4096]{};
@@ -215,18 +222,17 @@ public:
             std::transform(extension.begin(), extension.end(), extension.begin(), ::towlower);
             if (extension == L".mp3" && !SameFile(selected, loadedPath_)) {
                 Diagnostics::Info(L"Edit lyrics (browser selection): " + selected.wstring());
-                std::thread([this, selected] { OpenBrowsedLyricsEditor(selected); }).detach();
+                StartEditor([this, selected] { OpenBrowsedLyricsEditor(selected); });
             } else {
                 double length = 0.0; char lengthQuery[64]{};
                 std::snprintf(lengthQuery, sizeof(lengthQuery), "deck %d get_songlength", currentDeck_ > 0 ? currentDeck_ : 1);
                 if (FAILED(GetInfo(lengthQuery, &length))) length = 0.0;
                 const double position = CurrentPositionMs() / 1000.0;
-                std::thread([this, length, position] { OpenEmbeddedLyricsEditor(length, position); }).detach();
+                StartEditor([this, length, position] { OpenEmbeddedLyricsEditor(length, position); });
             }
         }
-        else if (id == 16 && startHereButton_) { startHereButton_ = 0; StartLyricsHere(); }
         else if ((id == 17 && earlierButton_) || (id == 18 && laterButton_)) {
-            // 0.1 s on the +-5 s Timing offset slider; positive offset = lyrics later.
+            // 0.1 s within +-5 s; positive offset = lyrics later.
             ResolveButtonTrack();
             std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
             timingOffsetParameter_ = std::clamp(timingOffsetParameter_ + (id == 18 ? 0.01f : -0.01f), 0.0f, 1.0f);
@@ -240,41 +246,18 @@ public:
         }
         else if (id == 19 && saveOffsetButton_) { saveOffsetButton_ = 0; SaveOffsetToTag(); }
         else if (id == 10 && advancedButton_) { OpenAdvancedDialog(); advancedButton_ = 0; }
-        else if ((id == 12 || id == 13 || id == 15) && settingsSynced_) {
-            // Shared settings: persist and tell the other instances. Ignored until the first
-            // frame so VirtualDJ restoring this plugin's own saved values on load can't
-            // overwrite what the other plugin saved.
-            std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
-            SaveAdvancedSettings();
-            PublishSettingsChange();
-            texture_.Reset();
-            headingTexture_.Reset();
-        }
         return S_OK;
     }
     HRESULT VDJ_API OnGetParameterString(int id, char* output, int outputSize) override {
         if (!output || outputSize <= 0) return E_NOTIMPL;
 
-        int percent = 0;
-        if (id == 1) percent = static_cast<int>(FontScale() * 100.0f + 0.5f);
-        else if (id == 4) percent = static_cast<int>(VerticalPosition() * 100.0f + 0.5f);
-        else if (id == 3) {
-            std::snprintf(output, static_cast<std::size_t>(outputSize), "%zu", PageSize());
-            return S_OK;
-        } else if (id == 2) {
-            std::snprintf(output, static_cast<std::size_t>(outputSize), "%zu", TimedLineCount());
-            return S_OK;
-        } else if (id == 13) {
-            std::snprintf(output, static_cast<std::size_t>(outputSize), "%d s", CountdownGapSeconds());
-            return S_OK;
-        } else if (id == 17 || id == 18 || id == 19) {
-            // No offset slider any more: show the nudged amount on the buttons (if the skin
+        if (id == 17 || id == 18 || id == 19) {
+            // Show the nudged amount on the buttons (if the skin
             // displays button values) -- "0 ms" means nothing to save.
             std::snprintf(output, static_cast<std::size_t>(outputSize), "%+d ms", TimingOffsetMs());
             return S_OK;
-        } else return E_NOTIMPL;
-        std::snprintf(output, static_cast<std::size_t>(outputSize), "%d%%", percent);
-        return S_OK;
+        }
+        return E_NOTIMPL;
     }
     HRESULT VDJ_API OnGetPluginInfo(TVdjPluginInfo8* info) override {
         info->PluginName = LRC_PLUGIN_NAME;
@@ -293,7 +276,63 @@ public:
         info->Bitmap = nullptr;
         return S_OK;
     }
-    ULONG VDJ_API Release() override { delete this; return 0; }
+    ULONG VDJ_API Release() override {
+        // The editor window (or a tag write waiting for its file) may outlive the effect: it holds
+        // its own reference and the last one out deletes the plugin. No VirtualDJ calls from now on.
+        released_ = true;
+        HRESULT ignored = S_OK;
+        CrashGuard::Run(L"Release", [this] {
+            bool pending = false;
+            {
+                std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
+                pending = !pendingWrites_.empty();
+            }
+            DeviceClose();
+            if (pending) StartWorker([] {});   // finishes the pending writes, see StartWorker
+            return S_OK;
+        }, &ignored);
+        DropReference();
+        return 0;
+    }
+    void DropReference() { if (references_.fetch_sub(1) == 1) delete this; }
+    // Background work that keeps the plugin alive until it is done. An exception escaping a
+    // std::thread would end VirtualDJ, hence the guard.
+    template <class Work>
+    bool StartWorker(Work work) {
+        // The thread runs code of this DLL, so the DLL must stay loaded even if VirtualDJ
+        // unloads the plugin meanwhile.
+        HMODULE module{};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                reinterpret_cast<LPCWSTR>(&moduleAnchor), &module)) return false;
+        references_.fetch_add(1);
+        try {
+            std::thread([this, work = std::move(work)]() mutable {
+                HRESULT ignored = S_OK;
+                CrashGuard::Run(L"background work", [&] { work(); return S_OK; }, &ignored);
+                if (released_) CrashGuard::Run(L"pending tag writes", [this] { FinishPendingWrites(); return S_OK; }, &ignored);
+                DropReference();
+            }).detach();
+        } catch (...) {
+            references_.fetch_sub(1);   // never the last one: the caller is still using the plugin
+            return false;
+        }
+        return true;
+    }
+    template <class Work>
+    void StartEditor(Work work) {
+        if (editorOpen_.exchange(true)) {
+            Diagnostics::Info(L"The lyrics editor is already open");
+            return;
+        }
+        const bool started = StartWorker([this, work = std::move(work)]() mutable {
+            struct Closed { std::atomic<bool>& open; ~Closed() { open = false; } } closed{editorOpen_};
+            work();
+        });
+        if (!started) {
+            editorOpen_ = false;
+            Diagnostics::Error(L"Cannot start the lyrics editor");
+        }
+    }
     HRESULT VDJ_API OnDeviceInit() override {
         HRESULT result = E_FAIL;
         CrashGuard::Run(L"OnDeviceInit", [this] { return DeviceInit(); }, &result);
@@ -426,6 +465,7 @@ public:
         }
         const auto* utf8Path = reinterpret_cast<const char8_t*>(pathBuffer);
         const std::filesystem::path path{std::u8string{utf8Path}};
+        SweepSharedLines(path, path != loadedPath_);
         if (path.empty()) {
             loadedPath_.clear();
             lyrics_ = {};
@@ -437,6 +477,7 @@ public:
             LoadTrackHeading(deck);
             texture_.Reset();
             lyrics_ = {};
+            hashtagPending_ = false;
             activeLine_ = 0;
             untimedScrollActive_ = false;
             recordTimingParameter_ = 0;
@@ -452,10 +493,13 @@ public:
                 Diagnostics::Error(L"No lyrics found for: " + loadedPath_.wstring() + L"; " + completed->result.error);
             } else {
                 Diagnostics::Info(L"Lyrics loaded: " + loadedPath_.wstring());
+                AdoptSharedLine(/*animate=*/false);
                 if (autoTagLrcParameter_) EnsureLyricsHashtag(deck, lyrics_.synchronized);
             }
         }
         ApplyLiveEdit();
+        if (std::exchange(hashtagPending_, false) && autoTagLrcParameter_ && !lyrics_.empty())
+            EnsureLyricsHashtag(deck, lyrics_.synchronized);
         if (lyrics_.empty()) {
             if (!texture_.UpdateMessage(L"...", width, height, FontScale(), VerticalPosition(),
                                         backgroundParameter_ != 0, BackgroundColor()) ||
@@ -466,6 +510,7 @@ public:
             return S_OK;
         }
         if (!lyrics_.synchronized) {
+            AdoptSharedLine(/*animate=*/true);
             if (!UpdateUntimedRibbon() || !DrawLyricsTexture())
                 Diagnostics::Error(L"Failed to render untimed lyrics ribbon");
             DrawHeadingBanner();
@@ -723,6 +768,10 @@ private:
             if (activeLine_ + 1 < lyrics_.lines.size()) BeginUntimedScroll(activeLine_ + 1);
             return;
         }
+        if (recordedTimes_.size() != lyrics_.lines.size()) {   // lyrics loaded or edited since
+            recordedTimes_.assign(lyrics_.lines.size(), -1);
+            recordingNextLine_ = 0;
+        }
         if (recordingNextLine_ >= lyrics_.lines.size() || currentDeck_ <= 0) return;
         double elapsed = 0.0; char command[128]{};
         std::snprintf(command, sizeof(command), "deck %d get_time 'elapsed' 'absolute'", currentDeck_);
@@ -731,6 +780,39 @@ private:
         if (target != activeLine_) BeginUntimedScroll(target);
         recordedTimes_[target] = static_cast<std::int64_t>(elapsed);
         if (recordingNextLine_ == lyrics_.lines.size()) QueueTimingRecording();
+    }
+
+    // ---- Untimed line shared with the other instances ------------------------------------
+    void PublishLine() {
+        if (auto* lines = SharedLines(); lines && !loadedPath_.empty())
+            lines->Set(SharedLineTable::Key(loadedPath_), activeLine_);
+    }
+    void AdoptSharedLine(bool animate) {
+        auto* lines = SharedLines();
+        if (!lines || lyrics_.synchronized || lyrics_.lines.empty()) return;
+        const auto target = std::min(lines->Get(SharedLineTable::Key(loadedPath_)), lyrics_.lines.size() - 1);
+        if (target == activeLine_) return;
+        if (animate) BeginUntimedScroll(target);
+        else { activeLine_ = target; untimedScrollActive_ = false; }
+    }
+    // Twice a second (or at once when the track changed): forget lines of unloaded tracks.
+    void SweepSharedLines(const std::filesystem::path& current, bool force) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - lastLineSweep_ < std::chrono::milliseconds(500)) return;
+        lastLineSweep_ = now;
+        auto* lines = SharedLines();
+        if (!lines) return;
+        std::vector<std::uint64_t> loaded{SharedLineTable::Key(current)};
+        double decks = 4.0;
+        if (FAILED(GetInfo("get_decks", &decks)) || decks < 4.0) decks = 4.0;
+        for (int deck = 1; deck <= static_cast<int>(std::min(decks, 99.0)); ++deck) {
+            char command[64]{}, value[4096]{};
+            std::snprintf(command, sizeof(command), "deck %d get_filepath", deck);
+            if (SUCCEEDED(GetStringInfo(command, value, sizeof(value))) && value[0])
+                loaded.push_back(SharedLineTable::Key(
+                    std::filesystem::path{std::u8string(reinterpret_cast<const char8_t*>(value))}));
+        }
+        lines->Retain(loaded);
     }
 
     void LoadTrackHeading(int deck) {
@@ -782,26 +864,7 @@ private:
         return SUCCEEDED(GetInfo(query, &elapsed)) ? elapsed : -1.0;
     }
 
-    // "Start here": the vocals start now -> move every timestamp by the same amount so the first
-    // line starts at the current position, show it at once and save it to the MP3 tag (written
-    // right away, or after the track is unloaded when VirtualDJ holds the file).
-    void StartLyricsHere() {
-        std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
-        if (loadedPath_.empty() || lyrics_.empty() || !lyrics_.synchronized) {
-            Diagnostics::Error(L"Start here needs timed lyrics on the playing track");
-            return;
-        }
-        const double position = CurrentPositionMs();
-        if (position < 0) return;
-        auto text = LyricsText(lyrics_, true);
-        std::int64_t delta = 0;
-        if (!ShiftLrcTimestamps(text, static_cast<std::int64_t>(position), &delta)) return;
-        timingOffsetParameter_ = 0.5f;   // the shift replaces any temporary offset
-        SaveEditedLyrics(loadedPath_, text, true, /*applyLiveDisplay=*/true);
-        Diagnostics::Info(L"Start here: timestamps moved by " + std::to_wstring(delta) + L" ms");
-    }
-
-    // "Save offset": make the temporary Timing offset permanent -- every timestamp moves by it
+    // "Save timing": make the Lyrics earlier/later shift permanent -- every timestamp moves by it
     // (a line shown at elapsed - offset really belongs at its time + offset) and it resets to 0.
     void SaveOffsetToTag() {
         std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
@@ -813,7 +876,7 @@ private:
         if (!ShiftLrcTimestamps(text, first + offset, &delta)) return;
         timingOffsetParameter_ = 0.5f;
         SaveEditedLyrics(loadedPath_, text, true, /*applyLiveDisplay=*/true);
-        Diagnostics::Info(L"Save offset: timestamps moved by " + std::to_wstring(delta) + L" ms");
+        Diagnostics::Info(L"Save timing: timestamps moved by " + std::to_wstring(delta) + L" ms");
     }
 
     void OpenEmbeddedLyricsEditor(double durationSeconds, double positionSeconds = -1.0) {
@@ -922,34 +985,22 @@ private:
         // look like they silently vanished. A plain exclusive-open probe needs no VDJ API call at
         // all, so it's safe to try right here: if nothing else holds the file open, write now
         // instead of waiting for a render frame that might not come for a while.
-        const bool fileIsFree = [&targetPath] {
-            const HANDLE probe = CreateFileW(targetPath.c_str(), GENERIC_READ, 0, nullptr,
-                                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (probe == INVALID_HANDLE_VALUE) return false;
-            CloseHandle(probe);
-            return true;
-        }();
+        const bool fileIsFree = FileIsFree(targetPath);
         {
             std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
-            if (fileIsFree) {
-                const std::wstring arguments = L"--write-editor-text \"" + targetPath.wstring() +
-                    L"\" \"" + pendingTextPath.wstring() + L"\" " +
-                    (edit.synchronized ? L"timed" : L"untimed");
-                RunTagWriterScript(arguments, L"embedded lyrics");
-            } else {
-                pendingEditorTextPath_ = pendingTextPath;
-                pendingEditorAudioPath_ = targetPath;
-                pendingEditorSynchronized_ = edit.synchronized;
-                pendingEditorWrite_ = true;
-            }
+            QueueTagWrite(targetPath, edit.synchronized ? "timed" : "untimed", Utf8(editedText), pendingTextPath);
+            if (fileIsFree) CommitTagWrites([&](const auto& path) { return path == targetPath; });
             // Only refresh the on-screen lyrics if the track being edited is still the one
             // actually loaded; it may have changed on deck while the dialog was open.
             if (applyLiveDisplay && SameFile(targetPath, loadedPath_)) {
                 lyrics_ = validation.document;
                 activeLine_ = 0;
                 untimedScrollActive_ = false;
+                PublishLine();
                 texture_.Reset();
-                if (currentDeck_ > 0) EnsureLyricsHashtag(currentDeck_, edit.synchronized);
+                // This may be the editor's own thread, where VirtualDJ must not be called: the
+                // next frame updates the User 1 tag.
+                hashtagPending_ = true;
             }
             PublishLiveEdit(targetPath, editedText);
         }
@@ -985,7 +1036,8 @@ private:
         lyrics_ = std::move(edited.document);
         activeLine_ = 0;
         untimedScrollActive_ = false;
-        timingOffsetParameter_ = 0.5f;   // Start here / Save offset already moved the timestamps
+        hashtagPending_ = true;
+        timingOffsetParameter_ = 0.5f;   // the edit already moved the timestamps
         texture_.Reset();
         Diagnostics::Info(L"Lyrics edited in another instance applied: " + loadedPath_.wstring());
     }
@@ -999,12 +1051,91 @@ private:
             return;
         }
         std::error_code error;
-        pendingTimingPath_ = std::filesystem::temp_directory_path(error) /
+        const auto timingPath = std::filesystem::temp_directory_path(error) /
             (L"EmbeddedLyrics-" + std::to_wstring(std::hash<std::wstring>{}(loadedPath_.wstring())) + L".timing");
-        std::ofstream output(pendingTimingPath_, std::ios::binary | std::ios::trunc);
-        for (std::size_t i=0;i<lyrics_.lines.size();++i) output << recordedTimes_[i] << '\t' << Utf8(lyrics_.lines[i].text) << '\n';
-        output.close(); pendingAudioPath_ = loadedPath_; pendingTimingWrite_ = true; recordTimingParameter_ = 0;
+        std::ostringstream content;
+        for (std::size_t i=0;i<lyrics_.lines.size();++i) content << recordedTimes_[i] << '\t' << Utf8(lyrics_.lines[i].text) << '\n';
+        std::ofstream(timingPath, std::ios::binary | std::ios::trunc) << content.str();
+        recordTimingParameter_ = 0;
+        QueueTagWrite(loadedPath_, "recording", content.str(), timingPath);
         Diagnostics::Info(L"Timing recorded; waiting for track unload");
+    }
+    // Tag writes wait here until their MP3 is unloaded. One entry per MP3, the newest one wins;
+    // several edited tracks can wait at the same time. They are also kept on disk, so closing
+    // VirtualDJ with the track still loaded only postpones the write to the next start.
+    void QueueTagWrite(const std::filesystem::path& audio, const std::string& mode, const std::string& content,
+                       const std::filesystem::path& temporaryText) {
+        std::erase_if(pendingWrites_, [&](const PendingJobs::Job& job) { return SameFile(job.audio, audio); });
+        if (auto job = Jobs().Store(audio, mode, content, LyricsFingerprint(audio))) {
+            std::error_code error;
+            std::filesystem::remove(temporaryText, error);
+            pendingWrites_.push_back(std::move(*job));
+            return;
+        }
+        Diagnostics::Error(L"Cannot keep the pending lyrics on disk; they are lost if VirtualDJ closes first");
+        pendingWrites_.push_back({mode, audio, temporaryText, {}});
+    }
+    static PendingJobs Jobs() {
+        return {AdvancedSettingsPath().parent_path() / L"LRC Pending", GetCurrentProcessId()};
+    }
+    // The lyrics an edit was made against; if they differ later, somebody else changed them.
+    std::uint64_t LyricsFingerprint(const std::filesystem::path& audio) const {
+        return std::hash<std::wstring>{}(LyricsText(LoadEmbeddedTimedLyrics(audio).document, true) + L'\0' +
+                                         LyricsText(LoadEmbeddedUntimedLyrics(audio).document, false));
+    }
+    // Writes left behind by a VirtualDJ that was closed before the track was unloaded.
+    void AdoptPendingWrites() {
+        if (!Jobs().Any()) return;
+        StartWorker([this] {   // reads MP3s: not on VirtualDJ's own thread
+            auto adopted = Jobs().Adopt([](std::uint32_t process) {
+                const HANDLE handle = OpenProcess(SYNCHRONIZE, FALSE, process);
+                if (!handle) return GetLastError() == ERROR_ACCESS_DENIED;
+                const bool running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+                CloseHandle(handle);
+                return running;
+            }, [this](const std::filesystem::path& audio) { return LyricsFingerprint(audio); });
+            std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
+            for (auto& job : adopted) {
+                Diagnostics::Info(L"Finishing lyrics left from the last session: " + job.audio.wstring());
+                pendingWrites_.push_back(std::move(job));
+            }
+            CommitTagWrites([](const auto& path) { return FileIsFree(path); });
+        });
+    }
+    template <class Ready>
+    void CommitTagWrites(Ready ready) {
+        for (auto it = pendingWrites_.begin(); it != pendingWrites_.end();) {
+            if (!ready(it->audio)) { ++it; continue; }
+            const auto job = std::move(*it);
+            it = pendingWrites_.erase(it);
+            if (!PendingJobs::Current(job)) continue;   // a newer edit in another instance replaced it
+            const auto files = L" \"" + job.audio.wstring() + L"\" \"" + job.text.wstring() + L"\"";
+            if (job.mode == "recording") RunTagWriterScript(L"--write-recording" + files, L"recorded timing", job);
+            else RunTagWriterScript(L"--write-editor-text" + files + (job.mode == "timed" ? L" timed" : L" untimed"),
+                                    L"embedded lyrics", job);
+        }
+    }
+    static bool FileIsFree(const std::filesystem::path& path) {
+        const HANDLE probe = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr,
+                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (probe == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(probe);
+        return true;
+    }
+    // After Release there are no frames and no VirtualDJ calls, so watch the files themselves.
+    void FinishPendingWrites() {
+        for (;;) {
+            {
+                std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
+                PollTagWriterScripts();
+                std::error_code error;
+                CommitTagWrites([](const auto& path) { return FileIsFree(path); });
+                std::erase_if(pendingWrites_, [&](const PendingJobs::Job& job) {
+                    return !std::filesystem::exists(job.audio, error) && !error; });
+                if (pendingWrites_.empty() && pendingScripts_.empty()) return;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
     }
     bool TrackLoadedAnywhere(const std::filesystem::path& path) {
         for (int deck=1; deck<=4; ++deck) { char command[64]{}, value[4096]{}; std::snprintf(command,sizeof(command),"deck %d get_filepath",deck);
@@ -1028,7 +1159,7 @@ private:
     // background; PollTagWriterScripts picks up its exit code and any stdout/stderr on a later
     // frame). Waiting here would stall the render thread for however long python.exe takes to
     // start and run, which is exactly the stutter the rest of this file works hard to avoid.
-    void RunTagWriterScript(const std::wstring& arguments, const wchar_t* label) {
+    void RunTagWriterScript(const std::wstring& arguments, const wchar_t* label, const PendingJobs::Job& job) {
         const auto helper = HelperExecutable();
         const auto script = PluginDirectory() / L"EmbeddedLyricsTagWriter.py";
         const std::wstring command = !helper.empty()
@@ -1038,7 +1169,8 @@ private:
 
         std::error_code fsError;
         const auto outputPath = std::filesystem::temp_directory_path(fsError) /
-            (L"EmbeddedLyricsTagWriter-" + std::to_wstring(GetTickCount64()) + L".log");
+            (L"EmbeddedLyricsTagWriter-" + std::to_wstring(GetTickCount64()) + L"-" +
+             std::to_wstring(++tagWriterCount_) + L".log");
         SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         HANDLE output = CreateFileW(outputPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                                     &inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
@@ -1066,7 +1198,7 @@ private:
         }
         CloseHandle(process.hThread);
         pendingScripts_.push_back({process.hProcess,
-            output != INVALID_HANDLE_VALUE ? outputPath : std::filesystem::path{}, label});
+            output != INVALID_HANDLE_VALUE ? outputPath : std::filesystem::path{}, label, job});
         Diagnostics::Info(std::wstring(L"Queued tag writer for ") + label);
     }
     // Non-blocking: reaps any tag-writer processes that have finished since the last frame and
@@ -1094,6 +1226,7 @@ private:
                                   std::to_wstring(exitCode) +
                                   (captured.empty() ? L"" : L"; output: " + captured));
             } else {
+                PendingJobs::Finish(it->job);   // a failed one stays on disk for the next start
                 Diagnostics::Info(L"Tag writer for " + it->label + L" completed successfully");
             }
             it = pendingScripts_.erase(it);
@@ -1101,18 +1234,7 @@ private:
     }
     void TryCommitPendingRecording() {
         PollTagWriterScripts();
-        if (pendingEditorWrite_ && !TrackLoadedAnywhere(pendingEditorAudioPath_)) {
-            const std::wstring arguments = L"--write-editor-text \"" +
-                pendingEditorAudioPath_.wstring() + L"\" \"" + pendingEditorTextPath_.wstring() +
-                L"\" " + (pendingEditorSynchronized_ ? L"timed" : L"untimed");
-            RunTagWriterScript(arguments, L"embedded lyrics");
-            pendingEditorWrite_ = false;
-        }
-        if (!pendingTimingWrite_ || TrackLoadedAnywhere(pendingAudioPath_)) return;
-        const std::wstring arguments = L"--write-recording \"" + pendingAudioPath_.wstring() +
-            L"\" \"" + pendingTimingPath_.wstring() + L"\"";
-        RunTagWriterScript(arguments, L"recorded timing");
-        pendingTimingWrite_ = false;
+        CommitTagWrites([this](const auto& path) { return !TrackLoadedAnywhere(path); });
     }
 
     void OpenAdvancedDialog() {
@@ -1130,13 +1252,22 @@ private:
         settings.useUpfaders = useVolumeFadersParameter_ != 0;
         settings.autoTag = autoTagLrcParameter_ != 0;
         settings.recordTiming = recordTimingParameter_ != 0;
+        settings.wholeLine = wholeLineHighlightParameter_ != 0;
+        settings.showHeading = showHeadingParameter_ != 0;
+        settings.countdownGapSeconds = CountdownGapSeconds();
         if (!ShowAdvancedAppearanceDialog(GetForegroundWindow(), settings, customAppearance_)) return;
+        // Only now: the render thread must keep drawing while the dialog is open.
+        std::lock_guard<std::recursive_mutex> stateLock(stateMutex_);
         timedLines_ = settings.timedLines;
         untimedLines_ = settings.untimedLines;
         fontSizeParameter_ = (settings.fontPercent / 100.0f - 0.5f) / 1.5f;
         verticalPositionParameter_ = (settings.verticalPercent / 100.0f - 0.1f) / 0.8f;
         useVolumeFadersParameter_ = settings.useUpfaders;
         autoTagLrcParameter_ = settings.autoTag;
+        wholeLineHighlightParameter_ = settings.wholeLine;
+        showHeadingParameter_ = settings.showHeading;
+        countdownGapParameter_ = static_cast<float>(settings.countdownGapSeconds - 3) / 7.0f;
+        headingTexture_.Reset();
         if (recordTimingParameter_ != static_cast<int>(settings.recordTiming)) {
             recordTimingParameter_ = settings.recordTiming ? 1 : 0;
             HandleParameter(9);
@@ -1292,9 +1423,9 @@ private:
     LyricsDocument lyrics_;
     bool drawContextLogged_{};
     int lastLoggedWidth_{-1}, lastLoggedHeight_{-1}, lastLoggedDeck_{-1};
-    int nextLineButton_{}; int previousLineButton_{}; int advancedButton_{}; int editBrowsedButton_{};
+    int nextLineButton_{}; int previousLineButton_{}; int advancedButton_{};
     float fontSizeParameter_{1.0f / 3.0f}; int recordTimingParameter_{};
-    float verticalPositionParameter_{0.5f}; int editTextButton_{}; int startHereButton_{};
+    float verticalPositionParameter_{0.5f}; int editTextButton_{};
     int earlierButton_{}; int laterButton_{}; int saveOffsetButton_{};
     int untimedLines_{7}; int timedLines_{7};
     int wholeLineHighlightParameter_{};
@@ -1308,11 +1439,14 @@ private:
 
     std::size_t activeLine_{}; std::size_t scrollFromLine_{}; bool untimedScrollActive_{};
     std::chrono::steady_clock::time_point untimedScrollStarted_{};
+    std::chrono::steady_clock::time_point lastLineSweep_{};
     std::vector<std::int64_t> recordedTimes_; std::size_t recordingNextLine_{}; int currentDeck_{};
-    bool pendingTimingWrite_{}; std::filesystem::path pendingAudioPath_, pendingTimingPath_;
-    bool pendingEditorWrite_{}; bool pendingEditorSynchronized_{};
-    std::filesystem::path pendingEditorAudioPath_, pendingEditorTextPath_;
-    struct PendingScript { HANDLE process; std::filesystem::path outputPath; std::wstring label; };
+    std::vector<PendingJobs::Job> pendingWrites_;
+    bool hashtagPending_{};
+    unsigned tagWriterCount_{};
+    std::atomic<int> references_{1};
+    std::atomic<bool> released_{false}, editorOpen_{false};
+    struct PendingScript { HANDLE process; std::filesystem::path outputPath; std::wstring label; PendingJobs::Job job; };
     std::vector<PendingScript> pendingScripts_;
     MasterDeckSelector masterDeckSelector_;
     int useVolumeFadersParameter_{};

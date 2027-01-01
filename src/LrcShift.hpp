@@ -1,6 +1,6 @@
 #pragma once
 // Moves every [mm:ss.xx] timestamp in LRC text by the same amount so that the first one lands
-// on `firstMs` (e.g. where the vocals really start). Used by "Start here" in the plugin panel and
+// on `firstMs` (e.g. where the vocals really start). Used by "Save timing" in the plugin panel and
 // by "Shift" in the lyrics window. Returns false (text unchanged) when there is no timestamp.
 #include <algorithm>
 #include <cstdint>

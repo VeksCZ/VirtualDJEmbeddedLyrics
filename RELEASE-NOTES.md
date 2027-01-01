@@ -1,5 +1,18 @@
 # LRC Lyrics for VirtualDJ
 
+## Changes
+
+- **Simpler effect panel.** Button labels are now short enough to read: **Edit lyrics**, **Next line**, **Previous line**, **Advanced**, **Lyrics earlier**, **Lyrics later**, **Save timing** (was Save offset). **Whole line**, **Countdown gap** and **Show name** moved to **Advanced** and keep their values. **Start here** is gone: press **Edit lyrics** when the vocals begin and use *Shift timing*.
+- **Advanced** uses the normal Windows font and clearer names.
+- **Next line / Previous line** for plain lyrics now work from either plugin: pressing them in LRC Master moves the lyrics that LRC Deck draws and the other way round, including with the panel closed or from a keyboard shortcut. LRC Master and LRC Deck always show the same line.
+- Windows: fixed a possible crash when a line was changed while the next track was loading, or when lyrics were edited while **Record timing** was on.
+- Windows: turning the effect off while the **LRC lyrics** window is open, or before an edited track is unloaded, no longer loses the edit (and can no longer crash VirtualDJ).
+- Windows: editing (or recording) a second loaded track no longer discards the first one's unsaved lyrics. Each waits for its own track to be unloaded.
+- Windows: closing VirtualDJ while an edited or recorded track is still loaded no longer loses the lyrics. They are kept in `%LOCALAPPDATA%\VirtualDJ\LRC Pending` and written the next time the plugin loads, unless the lyrics in the MP3 were changed elsewhere in the meantime.
+- Windows: after an edit the User 1 lyrics tag is updated from VirtualDJ's own thread, and only when that tagging is switched on.
+- macOS: the video keeps running while the **LRC lyrics** or **Advanced** window is open, and **Lyrics earlier/later**, **Save timing** and saved edits now show in both LRC Master and LRC Deck, as on Windows.
+- README: keyboard shortcuts for Next/Previous line; the controls are described again from scratch.
+
 ## 0.4.6
 
 - The helper stores its data (TIDAL sign-in, reports) in `%LOCALAPPDATA%\VirtualDJEmbeddedLyrics\Lyrics` (macOS: `~/Library/Application Support/VirtualDJEmbeddedLyrics/Lyrics`) instead of `...\LyricsTools`. The old folder is copied on first use and left in place, so nobody has to sign in to TIDAL again. Tags converted by the helper now say "Converted by DJ Music Manager".

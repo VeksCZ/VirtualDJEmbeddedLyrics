@@ -19,6 +19,9 @@ struct AdvancedAppearanceSettings {
     bool useUpfaders{};
     bool autoTag{true};
     bool recordTiming{};
+    bool wholeLine{};
+    bool showHeading{true};
+    int countdownGapSeconds{5};
 };
 
 bool ShowAdvancedAppearanceDialog(HWND owner, AdvancedAppearanceSettings& settings,

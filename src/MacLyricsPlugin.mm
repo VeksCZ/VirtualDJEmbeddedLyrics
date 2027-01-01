@@ -10,6 +10,7 @@
 #include "MacLyricsWindow.hpp"
 #include "MacTextLayer.hpp"
 #include "MasterDeckSelector.hpp"
+#include "SharedLine.hpp"
 #include "vdjVideo8.h"
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <objc/runtime.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -143,6 +145,44 @@ MacTextStyle MakeTextStyle(const LrcSettings& s) {
     return style;
 }
 
+// State shared by LRC Master and LRC Deck. They are separate bundles in one process, so it hangs
+// on the process-wide NSProcessInfo object under a selector, which is unique across bundles.
+struct SharedState {
+    SharedLineTable lines;
+    std::mutex mutex;  // guards everything below
+    int offsetRevision{}, offsetMs{};
+    std::filesystem::path offsetPath;
+    int editRevision{};
+    std::filesystem::path editPath;
+    LyricsDocument edited;  // empty = the tag was saved, read it again
+};
+SharedState& Shared() {
+    static SharedState* state = []() -> SharedState* {
+        const void* key = sel_registerName("lrcVirtualDJSharedStateV1");
+        NSProcessInfo* owner = NSProcessInfo.processInfo;
+        @synchronized(owner) {
+            NSValue* existing = objc_getAssociatedObject(owner, key);
+            if (existing) return static_cast<SharedState*>(existing.pointerValue);
+            auto* created = new SharedState();   // lives as long as the process
+            objc_setAssociatedObject(owner, key, [NSValue valueWithPointer:created],
+                                     OBJC_ASSOCIATION_RETAIN);
+            return created;
+        }
+    }();
+    return *state;
+}
+SharedLineTable* SharedLines() { return &Shared().lines; }
+
+// Lets the render thread draw while a modal window is open.
+struct Unlocked {
+    explicit Unlocked(std::recursive_mutex& mutex) : mutex_(mutex) { mutex_.unlock(); }
+    ~Unlocked() { mutex_.lock(); }
+    Unlocked(const Unlocked&) = delete;
+    Unlocked& operator=(const Unlocked&) = delete;
+private:
+    std::recursive_mutex& mutex_;
+};
+
 std::wstring WideFromUtf8(const char* value) { return value ? LrclibWiden(value) : std::wstring{}; }
 
 NSPopUpButton* Popup(NSView* parent, NSRect frame, const char* const* names, std::size_t count, int selected) {
@@ -182,29 +222,22 @@ class MacLyricsPlugin final : public IVdjPluginVideoFx8 {
 public:
     HRESULT VDJ_API OnLoad() override {
         settings_ = LoadSettings();
-        ApplySettingsToParameters();
+        {   // only changes from now on
+            std::lock_guard<std::mutex> shared(Shared().mutex);
+            seenOffset_ = Shared().offsetRevision;
+            seenEdit_ = Shared().editRevision;
+        }
+        // VirtualDJ's effect panel shows the long name as the label and cuts it off, so both names
+        // are the same few words. Only what is pressed during a set is here; settings are in
+        // Advanced. Keep the order: keyboard shortcuts address buttons by position (README).
         // Same parameter set and ids as the Windows plugin.
-        if (DeclareParameterButton(&editTextButton_, 6,
-                                   "Edit or find lyrics: the song selected in the browser, otherwise the playing one",
-                                   "Edit lyrics") != S_OK ||
+        if (DeclareParameterButton(&editTextButton_, 6, "Edit lyrics", "Edit lyrics") != S_OK ||
             DeclareParameterButton(&nextLineButton_, 7, "Next line", "Next line") != S_OK ||
-            DeclareParameterButton(&previousLineButton_, 8, "Previous line", "Previous") != S_OK ||
+            DeclareParameterButton(&previousLineButton_, 8, "Previous line", "Previous line") != S_OK ||
             DeclareParameterButton(&advancedButton_, 10, "Advanced", "Advanced") != S_OK ||
-            DeclareParameterSwitch(&wholeLineParameter_, 12, "Highlight whole active line", "Whole line",
-                                   settings_.wholeLine) != S_OK ||
-            DeclareParameterSlider(&countdownGapParameter_, 13, "Countdown gap (3-10 seconds)", "Countdown gap",
-                                   countdownGapParameter_) != S_OK ||
-            DeclareParameterSwitch(&showHeadingParameter_, 15, "Show track name and artist", "Show name",
-                                   settings_.showHeading) != S_OK ||
-            DeclareParameterButton(&startHereButton_, 16,
-                                   "Timed lyrics: move all lines so the first one starts now", "Start here") != S_OK ||
-            DeclareParameterButton(&earlierButton_, 17, "Lyrics 0.1 s earlier (temporary; Save offset keeps it)",
-                                   "Earlier 0.1s") != S_OK ||
-            DeclareParameterButton(&laterButton_, 18, "Lyrics 0.1 s later (temporary; Save offset keeps it)",
-                                   "Later 0.1s") != S_OK ||
-            DeclareParameterButton(&saveOffsetButton_, 19,
-                                   "Save the Earlier/Later shift into the MP3 tag (moves all timestamps)",
-                                   "Save offset") != S_OK)
+            DeclareParameterButton(&earlierButton_, 17, "Lyrics earlier", "Lyrics earlier") != S_OK ||
+            DeclareParameterButton(&laterButton_, 18, "Lyrics later", "Lyrics later") != S_OK ||
+            DeclareParameterButton(&saveOffsetButton_, 19, "Save timing", "Save timing") != S_OK)
             return -1;
         return S_OK;
     }
@@ -216,10 +249,15 @@ public:
 
     HRESULT HandleParameter(int id) {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (id == 7 && nextLineButton_) { AdvanceUntimedLine(); nextLineButton_ = 0; }
-        else if (id == 8 && previousLineButton_) {
-            if (!lyrics_.synchronized && activeLine_ > 0) BeginUntimedScroll(activeLine_ - 1);
-            previousLineButton_ = 0;
+        if ((id == 7 && nextLineButton_) || (id == 8 && previousLineButton_)) {
+            // The instance that draws the lyrics may be another one (LRC Master vs. LRC Deck):
+            // work on the playing track's shared line and publish the result.
+            nextLineButton_ = previousLineButton_ = 0;
+            ResolveButtonTrack();
+            AdoptSharedLine(/*animate=*/false);
+            if (id == 7) AdvanceUntimedLine();
+            else if (!lyrics_.synchronized && activeLine_ > 0) BeginUntimedScroll(activeLine_ - 1);
+            PublishLine();
         } else if (id == 10 && advancedButton_) { advancedButton_ = 0; OpenAdvancedDialog(); }
         else if (id == 6 && editTextButton_) {
             editTextButton_ = 0;
@@ -246,37 +284,24 @@ public:
                 OpenLyricsWindow(std::filesystem::path{std::u8string(reinterpret_cast<const char8_t*>(value))}, length,
                                  position / 1000.0);
             }
-        } else if (id == 16 && startHereButton_) {
-            startHereButton_ = 0;
-            StartLyricsHere();
         } else if ((id == 17 && earlierButton_) || (id == 18 && laterButton_)) {
-            // 0.1 s on the +-5 s Timing offset slider; positive offset = lyrics later.
+            // 0.1 s within +-5 s; positive offset = lyrics later.
+            ResolveButtonTrack();
             timingOffsetParameter_ = std::clamp(timingOffsetParameter_ + (id == 18 ? 0.01f : -0.01f), 0.0f, 1.0f);
             earlierButton_ = laterButton_ = 0;
+            PublishOffset();
         } else if (id == 19 && saveOffsetButton_) {
             saveOffsetButton_ = 0;
+            ResolveButtonTrack();
             const int offset = TimingOffsetMs();
             if (offset != 0 && !lyrics_.empty() && lyrics_.synchronized)
                 ShiftLyricsTo(lyrics_.lines.front().timeMs + offset);
-        } else if ((id == 12 || id == 13 || id == 15) && settingsSynced_) {
-            // Panel options are shared settings: persist and tell the other instances.
-            settings_.wholeLine = wholeLineParameter_ != 0;
-            settings_.showHeading = showHeadingParameter_ != 0;
-            settings_.countdownGapSeconds = CountdownGapSeconds();
-            SaveSettings(settings_);
-            PublishSettingsChange();
-            lyricsLayer_.Reset();
-            bannerLayer_.Reset();
         }
         return S_OK;
     }
 
     HRESULT VDJ_API OnGetParameterString(int id, char* output, int outputSize) override {
         if (!output || outputSize <= 0) return E_NOTIMPL;
-        if (id == 13) {
-            std::snprintf(output, static_cast<std::size_t>(outputSize), "%d s", CountdownGapSeconds());
-            return S_OK;
-        }
         if (id == 17 || id == 18 || id == 19) {
             std::snprintf(output, static_cast<std::size_t>(outputSize), "%+d ms", TimingOffsetMs());
             return S_OK;
@@ -335,12 +360,17 @@ public:
         std::snprintf(command, sizeof(command), "deck %d get_filepath", deck);
         if (GetStringInfo(command, pathBuffer, sizeof(pathBuffer)) != S_OK) return S_OK;
         const std::filesystem::path path{std::u8string(reinterpret_cast<const char8_t*>(pathBuffer))};
+        SweepSharedLines(path, path != loadedPath_);
         if (path.empty()) {
             loadedPath_.clear();
             lyrics_ = {};
             return S_OK;
         }
-        if (reloadRequested_.exchange(false)) loadedPath_.clear();  // tags were just edited
+        if (reloadRequested_.exchange(false)) {  // tags were just edited
+            activeLine_ = 0;
+            PublishLine();
+            loadedPath_.clear();
+        }
         if (path != loadedPath_) {
             loadedPath_ = path;
             LoadTrackHeading(deck);
@@ -357,8 +387,10 @@ public:
         if (auto completed = loader_.Poll(); completed && completed->path == loadedPath_) {
             lyrics_ = std::move(completed->result.document);
             lyricsLayer_.Reset();
+            AdoptSharedLine(/*animate=*/false);
             if (!lyrics_.empty() && settings_.autoTag) EnsureLyricsHashtag(deck);
         }
+        ApplySharedChanges();
 
         const auto style = MakeTextStyle(settings_);
         id<MTLDevice> device = encoder.device;
@@ -366,6 +398,7 @@ public:
         if (lyrics_.empty()) {
             drawn = lyricsLayer_.UpdateMessage(device, L"...", width, height, FontScale(), VerticalPosition(), style);
         } else if (!lyrics_.synchronized) {
+            AdoptSharedLine(/*animate=*/true);
             drawn = UpdateUntimedRibbon(device, style);
         } else {
             double elapsedMs = 0.0;
@@ -382,12 +415,6 @@ public:
 
 private:
     // ---- Shared settings ---------------------------------------------------------------
-    void ApplySettingsToParameters() {
-        wholeLineParameter_ = settings_.wholeLine;
-        showHeadingParameter_ = settings_.showHeading;
-        countdownGapParameter_ = static_cast<float>(settings_.countdownGapSeconds - 3) / 7.0f;
-    }
-
     int SettingsRevision() {
         double revision = 0.0;
         if (GetInfo("get_var '$lrc_settings_rev'", &revision) != S_OK) return seenSettingsRevision_;
@@ -407,7 +434,6 @@ private:
             // First frame: VirtualDJ has restored this plugin's own saved parameters by now;
             // the shared settings win so Master and Deck always agree.
             settings_ = LoadSettings();
-            ApplySettingsToParameters();
             seenSettingsRevision_ = SettingsRevision();
             settingsSynced_ = true;
             return;
@@ -416,16 +442,13 @@ private:
         if (revision == seenSettingsRevision_) return;
         seenSettingsRevision_ = revision;
         settings_ = LoadSettings();
-        ApplySettingsToParameters();
         lyricsLayer_.Reset();
         bannerLayer_.Reset();
     }
 
     float FontScale() const { return static_cast<float>(settings_.fontPercent) / 100.0f; }
     float VerticalPosition() const { return static_cast<float>(settings_.verticalPercent) / 100.0f; }
-    int CountdownGapSeconds() const {
-        return 3 + static_cast<int>(std::clamp(countdownGapParameter_, 0.0f, 1.0f) * 7.0f + 0.5f);
-    }
+    int CountdownGapSeconds() const { return settings_.countdownGapSeconds; }
     int TimingOffsetMs() const {
         const int raw = static_cast<int>((std::clamp(timingOffsetParameter_, 0.0f, 1.0f) - 0.5f) * 10000.0f);
         return static_cast<int>(std::lround(raw / 10.0)) * 10;
@@ -535,6 +558,102 @@ private:
                                         static_cast<std::size_t>(settings_.untimedLines));
     }
 
+    // ---- Offset and edits shared with the other instances ---------------------------------
+    void PublishOffset() {
+        if (loadedPath_.empty()) return;
+        auto& shared = Shared();
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        shared.offsetPath = loadedPath_;
+        shared.offsetMs = TimingOffsetMs();
+        seenOffset_ = ++shared.offsetRevision;
+    }
+    void PublishEdit(const std::filesystem::path& audio, const LyricsDocument& edited) {
+        auto& shared = Shared();
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        shared.editPath = audio;
+        shared.edited = edited;
+        seenEdit_ = ++shared.editRevision;   // this instance is already up to date
+    }
+    void ApplySharedChanges() {
+        auto& shared = Shared();
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        if (shared.offsetRevision != seenOffset_) {
+            seenOffset_ = shared.offsetRevision;
+            if (shared.offsetPath == loadedPath_)
+                timingOffsetParameter_ = std::clamp(0.5f + static_cast<float>(shared.offsetMs) / 10000.0f, 0.0f, 1.0f);
+        }
+        if (shared.editRevision == seenEdit_) return;
+        seenEdit_ = shared.editRevision;
+        if (shared.editPath != loadedPath_) return;
+        if (shared.edited.empty()) { reloadRequested_ = true; return; }
+        lyrics_ = shared.edited;
+        activeLine_ = 0;
+        untimedScrollActive_ = false;
+        timingOffsetParameter_ = 0.5f;   // the edit already moved the timestamps
+        lyricsLayer_.Reset();
+    }
+
+    // ---- Untimed line shared with the other instances ------------------------------------
+    void PublishLine() {
+        if (auto* lines = SharedLines(); lines && !loadedPath_.empty())
+            lines->Set(SharedLineTable::Key(loadedPath_), activeLine_);
+    }
+    void AdoptSharedLine(bool animate) {
+        auto* lines = SharedLines();
+        if (!lines || lyrics_.synchronized || lyrics_.lines.empty()) return;
+        const auto target = std::min(lines->Get(SharedLineTable::Key(loadedPath_)), lyrics_.lines.size() - 1);
+        if (target == activeLine_) return;
+        if (animate) BeginUntimedScroll(target);
+        else { activeLine_ = target; untimedScrollActive_ = false; }
+    }
+    // Twice a second (or at once when the track changed): forget lines of unloaded tracks.
+    void SweepSharedLines(const std::filesystem::path& current, bool force) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - lastLineSweep_ < std::chrono::milliseconds(500)) return;
+        lastLineSweep_ = now;
+        auto* lines = SharedLines();
+        if (!lines) return;
+        std::vector<std::uint64_t> loaded{SharedLineTable::Key(current)};
+        double decks = 4.0;
+        if (GetInfo("get_decks", &decks) != S_OK || decks < 4.0) decks = 4.0;
+        for (int deck = 1; deck <= static_cast<int>(std::min(decks, 99.0)); ++deck) {
+            char command[64]{}, value[4096]{};
+            std::snprintf(command, sizeof(command), "deck %d get_filepath", deck);
+            if (GetStringInfo(command, value, sizeof(value)) == S_OK && value[0])
+                loaded.push_back(SharedLineTable::Key(
+                    std::filesystem::path{std::u8string(reinterpret_cast<const char8_t*>(value))}));
+        }
+        lines->Retain(loaded);
+    }
+
+    // An instance that isn't drawing has no (or an old) track: ask VirtualDJ which one is playing
+    // and load its lyrics right away, as on Windows.
+    void ResolveButtonTrack() {
+#ifdef LRC_DECK_VARIANT
+        const int deck = currentDeck_ > 0 ? currentDeck_ : OwnDeck();
+#else
+        const int deck = VisibleVideoDeck();
+#endif
+        if (deck <= 0) return;
+        char command[64]{}, value[4096]{};
+        std::snprintf(command, sizeof(command), "deck %d get_filepath", deck);
+        if (GetStringInfo(command, value, sizeof(value)) != S_OK || !value[0]) return;
+        const std::filesystem::path path{std::u8string(reinterpret_cast<const char8_t*>(value))};
+        currentDeck_ = deck;
+        SweepSharedLines(path, path != loadedPath_);
+        if (path == loadedPath_ && !lyrics_.empty()) return;
+        loadedPath_ = path;
+        LoadTrackHeading(deck);
+        lyrics_ = LoadLyricsForTrack(path).document;
+        activeLine_ = 0;
+        untimedScrollActive_ = false;
+        timingOffsetParameter_ = 0.5f;
+        recordedTimes_.clear();
+        recordingNextLine_ = 0;
+        lyricsLayer_.Reset();
+        bannerLayer_.Reset();
+    }
+
     void LoadTrackHeading(int deck) {
         char command[128]{}, value[4096]{};
         std::snprintf(command, sizeof(command), "deck %d get_loaded_song 'artist'", deck);
@@ -586,7 +705,7 @@ private:
             NSAlert* alert = [[NSAlert alloc] init];
             alert.messageText = @"LRC lyrics";
             alert.informativeText = @"Load an MP3 on the deck, or select an MP3 song row in the browser first.";
-            [alert runModal];
+            { const Unlocked unlocked(mutex_); [alert runModal]; }
             return;
         }
         MacLyricsRequest request;
@@ -594,7 +713,10 @@ private:
         request.helper = HelperExecutable();
         request.durationSeconds = durationSeconds;
         request.positionSeconds = positionSeconds;
-        if (ShowMacLyricsWindow(request)) reloadRequested_ = true;
+        const bool saved = [&] { const Unlocked unlocked(mutex_); return ShowMacLyricsWindow(request); }();
+        if (!saved) return;
+        PublishEdit(audio, {});
+        if (audio == loadedPath_) reloadRequested_ = true;
     }
 
     // ---- Record timing (plain lyrics -> timed tags, written after the track is unloaded) -
@@ -626,14 +748,15 @@ private:
         recordTiming_ = false;
         if (extension != ".mp3") return;
         const char* tmp = std::getenv("TMPDIR");
-        pendingTimingPath_ = std::filesystem::path(tmp && *tmp ? tmp : "/tmp") /
+        const auto timingPath = std::filesystem::path(tmp && *tmp ? tmp : "/tmp") /
             ("EmbeddedLyrics-" + std::to_string(std::hash<std::string>{}(loadedPath_.string())) + ".timing");
-        std::ofstream output(pendingTimingPath_, std::ios::binary | std::ios::trunc);
+        std::ofstream output(timingPath, std::ios::binary | std::ios::trunc);
         for (std::size_t i = 0; i < lyrics_.lines.size(); ++i)
             output << recordedTimes_[i] << '\t' << LrclibUtf8(lyrics_.lines[i].text) << '\n';
         output.close();
-        pendingAudioPath_ = loadedPath_;
-        pendingTimingWrite_ = true;
+        // One entry per MP3, the newest wins; several recorded tracks can wait for unload.
+        std::erase_if(pendingTimings_, [&](const PendingTiming& item) { return item.audio == loadedPath_; });
+        pendingTimings_.push_back({loadedPath_, timingPath});
     }
 
     bool TrackLoadedAnywhere(const std::filesystem::path& path) {
@@ -647,17 +770,6 @@ private:
                 return true;
         }
         return false;
-    }
-
-    // "Start here": the vocals start now -> move every timestamp by the same amount so the first
-    // line starts at the current position; shown at once and saved to the MP3 tag by LrcHelper.
-    void StartLyricsHere() {
-        if (currentDeck_ <= 0) return;
-        char command[128]{};
-        std::snprintf(command, sizeof(command), "deck %d get_time 'elapsed' 'absolute'", currentDeck_);
-        double elapsed = 0.0;
-        if (GetInfo(command, &elapsed) != S_OK) return;
-        ShiftLyricsTo(static_cast<std::int64_t>(elapsed));
     }
 
     // Moves every timestamp so the first line starts at firstMs; shown at once, saved by LrcHelper.
@@ -678,6 +790,7 @@ private:
             for (auto& token : line.tokens) token.timeMs = std::max<std::int64_t>(0, token.timeMs + delta);
         }
         timingOffsetParameter_ = 0.5f;   // the shift replaces any temporary offset
+        PublishEdit(loadedPath_, lyrics_);
         lyricsLayer_.Reset();
         const auto helper = HelperExecutable();
         if (helper.empty()) return;
@@ -704,11 +817,13 @@ private:
     }
 
     void TryCommitPendingRecording() {
-        if (!pendingTimingWrite_ || TrackLoadedAnywhere(pendingAudioPath_)) return;
-        pendingTimingWrite_ = false;
+        const auto ready = std::find_if(pendingTimings_.begin(), pendingTimings_.end(),
+            [this](const PendingTiming& item) { return !TrackLoadedAnywhere(item.audio); });
+        if (ready == pendingTimings_.end()) return;
+        const auto audio = ready->audio, timing = ready->timing;
+        pendingTimings_.erase(ready);
         const auto helper = HelperExecutable();
         if (helper.empty()) return;
-        const auto audio = pendingAudioPath_, timing = pendingTimingPath_;
         // Never block the render thread on the helper.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             NSTask* task = [[NSTask alloc] init];
@@ -728,19 +843,23 @@ private:
             alert.informativeText = @"Shared by LRC Master and LRC Deck.";
             [alert addButtonWithTitle:@"Apply"];
             [alert addButtonWithTitle:@"Cancel"];
-            NSView* view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 400)];
+            NSView* view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 464)];
             const LrcSettings s = settings_;
+            NSButton* wholeLine = Check(view, NSMakeRect(0, 436, 270, 22), @"Highlight the whole line at once", s.wholeLine);
+            NSButton* heading = Check(view, NSMakeRect(290, 436, 260, 22), @"Show artist and title", s.showHeading);
+            NSTextField* gapLabel = Label(view, NSMakeRect(0, 408, 230, 20), @"");
+            NSSlider* gap = Slider(view, NSMakeRect(240, 406, 310, 24), 3, 10, s.countdownGapSeconds);
             Label(view, NSMakeRect(0, 372, 120, 20), @"Font");
             NSPopUpButton* font = Popup(view, NSMakeRect(130, 368, 150, 26), kFontNames, std::size(kFontNames), s.font);
-            Label(view, NSMakeRect(290, 372, 100, 20), @"Backdrop");
+            Label(view, NSMakeRect(290, 372, 100, 20), @"Text edge");
             NSPopUpButton* backdrop = Popup(view, NSMakeRect(390, 368, 160, 26), kBackdropNames, std::size(kBackdropNames), s.backdrop);
-            Label(view, NSMakeRect(0, 340, 120, 20), @"Strength");
+            Label(view, NSMakeRect(0, 340, 120, 20), @"Edge width");
             NSPopUpButton* strength = Popup(view, NSMakeRect(130, 336, 150, 26), kStrengthNames, std::size(kStrengthNames), s.strength);
             Label(view, NSMakeRect(0, 300, 120, 20), @"Text color");
             NSPopUpButton* text = Popup(view, NSMakeRect(130, 296, 150, 26), kPaletteNames, std::size(kPaletteNames), s.textColor);
             Label(view, NSMakeRect(290, 300, 100, 20), @"Highlight");
             NSPopUpButton* highlight = Popup(view, NSMakeRect(390, 296, 160, 26), kPaletteNames, std::size(kPaletteNames), s.highlightColor);
-            Label(view, NSMakeRect(0, 268, 120, 20), @"Read / waiting");
+            Label(view, NSMakeRect(0, 268, 120, 20), @"Sung lines");
             NSPopUpButton* read = Popup(view, NSMakeRect(130, 264, 150, 26), kPaletteNames, std::size(kPaletteNames), s.readColor);
             NSButton* background = Check(view, NSMakeRect(0, 228, 200, 22), @"Solid background", s.backgroundEnabled);
             NSPopUpButton* backgroundColor = Popup(view, NSMakeRect(210, 226, 150, 26), kBackgroundNames,
@@ -753,10 +872,11 @@ private:
             NSSlider* size = Slider(view, NSMakeRect(240, 122, 310, 24), 50, 200, s.fontPercent);
             NSTextField* positionLabel = Label(view, NSMakeRect(0, 92, 230, 20), @"");
             NSSlider* position = Slider(view, NSMakeRect(240, 90, 310, 24), 10, 90, s.verticalPercent);
-            NSButton* upfaders = Check(view, NSMakeRect(0, 52, 540, 22), @"Follow audio upfaders instead of the video crossfader", s.useUpfaders);
-            NSButton* autoTag = Check(view, NSMakeRect(0, 26, 540, 22), @"Add #sylt / # - uslt to VirtualDJ User 1", s.autoTag);
+            NSButton* upfaders = Check(view, NSMakeRect(0, 52, 540, 22), @"Follow volume faders, not the video crossfader", s.useUpfaders);
+            NSButton* autoTag = Check(view, NSMakeRect(0, 26, 540, 22), @"Tag songs with lyrics in User 1 (#sylt / # - uslt)", s.autoTag);
             NSButton* record = Check(view, NSMakeRect(0, 0, 540, 22), @"Record timing: Next line stamps plain lyrics, saved after unload", recordTiming_);
             auto refresh = [=] {
+                gapLabel.stringValue = [NSString stringWithFormat:@"Countdown in gaps from: %d s", static_cast<int>(gap.integerValue)];
                 timedLabel.stringValue = [NSString stringWithFormat:@"Timed lines: %d", static_cast<int>(timed.integerValue)];
                 untimedLabel.stringValue = [NSString stringWithFormat:@"Untimed lines: %d", static_cast<int>(untimed.integerValue)];
                 sizeLabel.stringValue = [NSString stringWithFormat:@"Font size: %d%%", static_cast<int>(size.integerValue)];
@@ -766,17 +886,24 @@ private:
             // Slider targets are weak: keep the relays alive for the lifetime of the dialog.
             LRCVDJActionRelay* relay = [[LRCVDJActionRelay alloc] init];
             relay.block = ^{ refresh(); };
-            for (NSSlider* slider in @[timed, untimed, size, position]) {
+            for (NSSlider* slider in @[gap, timed, untimed, size, position]) {
                 slider.continuous = YES;
                 slider.target = relay;
                 slider.action = @selector(fire:);
             }
             alert.accessoryView = view;
-            const bool apply = [alert runModal] == NSAlertFirstButtonReturn;
-            for (NSSlider* slider in @[timed, untimed, size, position]) slider.target = nil;
+            bool apply = false;
+            {
+                const Unlocked unlocked(mutex_);
+                apply = [alert runModal] == NSAlertFirstButtonReturn;
+            }
+            for (NSSlider* slider in @[gap, timed, untimed, size, position]) slider.target = nil;
             relay = nil;
             if (!apply) return;
             LrcSettings updated = settings_;
+            updated.wholeLine = wholeLine.state == NSControlStateValueOn;
+            updated.showHeading = heading.state == NSControlStateValueOn;
+            updated.countdownGapSeconds = static_cast<int>(gap.integerValue);
             updated.font = static_cast<int>(font.indexOfSelectedItem);
             updated.backdrop = static_cast<int>(backdrop.indexOfSelectedItem);
             updated.strength = static_cast<int>(strength.indexOfSelectedItem);
@@ -796,7 +923,7 @@ private:
                 recordTiming_ = recording;
                 recordedTimes_.assign(lyrics_.lines.size(), -1);
                 recordingNextLine_ = 0;
-                if (recordTiming_ && !lyrics_.synchronized) activeLine_ = 0;
+                if (recordTiming_ && !lyrics_.synchronized) { activeLine_ = 0; PublishLine(); }
             }
             settings_ = updated;
             SaveSettings(settings_);
@@ -823,15 +950,15 @@ private:
     std::chrono::steady_clock::time_point untimedScrollStarted_{};
     int currentDeck_{};
     std::atomic<bool> reloadRequested_{false};
+    std::chrono::steady_clock::time_point lastLineSweep_{};
     bool recordTiming_{};
     std::vector<std::int64_t> recordedTimes_;
     std::size_t recordingNextLine_{};
-    bool pendingTimingWrite_{};
-    std::filesystem::path pendingAudioPath_, pendingTimingPath_;
-    int editTextButton_{}, nextLineButton_{}, previousLineButton_{}, advancedButton_{}, editBrowsedButton_{};
-    int startHereButton_{}, earlierButton_{}, laterButton_{}, saveOffsetButton_{};
-    int wholeLineParameter_{}, showHeadingParameter_{1};
-    float countdownGapParameter_{2.0f / 7.0f};
+    struct PendingTiming { std::filesystem::path audio, timing; };
+    std::vector<PendingTiming> pendingTimings_;
+    int seenOffset_{}, seenEdit_{};
+    int editTextButton_{}, nextLineButton_{}, previousLineButton_{}, advancedButton_{};
+    int earlierButton_{}, laterButton_{}, saveOffsetButton_{};
     float timingOffsetParameter_{0.5f};
 };
 

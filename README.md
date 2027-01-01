@@ -72,10 +72,10 @@ shader covers LRC Deck's text. To keep the lyrics on top of those as well, keep
 text over the master output, so normally only one copy is visible (a second one
 can briefly show through while the crossfader blends two decks).
 
-LRC Master and LRC Deck share all appearance and Settings-panel options (stored
+LRC Master and LRC Deck share all settings in **Advanced** (stored
 in `%LOCALAPPDATA%\VirtualDJ\LRC Advanced.ini` on Windows and in the VirtualDJ
 preferences on macOS); a change saved in either one is picked up by the others
-immediately. The lyrics timing offset stays per deck. On macOS the installer puts
+immediately. A **Lyrics earlier/later** shift belongs to the track and shows in both. On macOS the installer puts
 `LRCDeck.bundle` into the `VideoEffect` folder next to `VideoOverlay`, and the same
 pad and `ONSONGLOAD` actions work there.
 
@@ -101,43 +101,46 @@ to an LRC file; nonstandard LRC metadata may not be recoverable.
 
 ## LRC Master controls
 
-- On Windows, **Advanced** contains **Font size**, **Timed lines**, **Untimed
-  lines** and **Vertical position**, with a live timed/untimed preview. Line counts
-  select 1–12 logical lines total, including the current line. Long lyrics can wrap.
-  Large line counts reduce the maximum font size to fit the video area.
-- Windows **Timing offset** is a main effect control ranging from −5000 to
-  +5000 ms in 10 ms steps, centered at 0 ms. For example, −10 ms displays and
-  highlights lyrics 10 ms earlier. The correction resets when the active track
-  changes and does not modify lyric timestamps.
-- Windows playback options use wide checkboxes in **Advanced** for following
-  audio upfaders, adding lyrics tags to User 1, and recording timing.
-- The main **Whole line** switch changes the default progressive highlighting to
-  highlighting the entire active line at its timestamp. **Countdown gap** selects
-  the minimum estimated pause from 3 to 10 seconds (default 5). A pause equal to
-  the threshold also shows the countdown. Untimed navigation is unchanged.
-- **Advanced** opens presets, font selection, outline/shadow options, colors,
-  and the optional solid video background. Its live sample previews those choices
-  before they are applied. The Custom preset is stored separately and survives
-  trying or applying a built-in preset. The top/bottom lyrics fade remains active
-  with either a transparent or solid background.
-- **Next line** and **Previous line** move through plain untimed lyrics.
-- **Edit lyrics** / **Edit browsed** open the **LRC lyrics** window for the loaded
-  or browsed MP3. It shows which lyrics the MP3 already has, lets you paste or type
-  Timed/Untimed text, and **Search TIDAL / LRCLIB** finds lyrics online (TIDAL by
-  ISRC, then by artist/title/length, then LRCLIB). The window reports where the
-  lyrics were found, what they matched and whether they are timed; nothing is
-  written until **Save to MP3 tag**. TIDAL needs your own TIDAL account, signed in
-  once in DJ Music Manager (it asks while downloading lyrics); LRCLIB needs no account. Without the bundled
-  helper the window still searches LRCLIB on its own. On macOS the same window
-  opens from LRC Master's **Edit lyrics** / **Edit browsed** buttons.
-- **Start here** fixes timed lyrics that start at the wrong moment: press it where the vocals
-  begin and all timestamps move so the first line starts there (saved to the MP3 tag). The
-  LRC lyrics window has the same as *First line at* + *Shift timing*.
-- **Record timing** timestamps plain lyrics and writes synchronized MP3 tags
-  after the track has been unloaded from all decks.
-- **Auto-tag lyrics** adds `#sylt` for synchronized lyrics or `# - uslt` for plain
-  untimed lyrics to VirtualDJ **User 1** after lyrics have been loaded. It also
-  replaces the older `#lrc` marker and preserves unrelated User 1 content.
+The effect panel has only what you need while playing:
+
+| Button | What it does |
+| --- | --- |
+| **Edit lyrics** | Opens the lyrics window for the MP3 selected in the browser, otherwise for the playing one. |
+| **Next line**, **Previous line** | Move plain (untimed) lyrics by one line. |
+| **Advanced** | Opens all settings. |
+| **Lyrics earlier**, **Lyrics later** | Shift timed lyrics by 0.1 s per press (up to 5 s). Temporary, resets with the next track. |
+| **Save timing** | Writes that shift into the MP3 tag. |
+
+Every button acts on the playing track no matter whether LRC Master or LRC Deck draws it,
+so one instance is enough for the keyboard, see [Keyboard shortcuts](#keyboard-shortcuts).
+
+**Edit lyrics** shows which lyrics the MP3 already has and lets you paste or type
+Timed/Untimed text. **Search TIDAL / LRCLIB** finds lyrics online (TIDAL by ISRC, then by
+artist/title/length, then LRCLIB) and reports where they were found, what they matched and
+whether they are timed. Nothing is written until **Save to MP3 tag**. TIDAL needs your own
+account, signed in once in DJ Music Manager (it asks while downloading lyrics); LRCLIB needs
+none. Without the bundled helper the window still searches LRCLIB on its own.
+
+If timed lyrics start at the wrong moment, press **Edit lyrics** exactly when the vocals
+begin: *First line at* is filled in with that position, then press *Shift timing* and save.
+(Select the playing song in the browser, or no MP3, so that the window opens for it.)
+
+**Advanced** contains:
+
+- Presets, font, text edge (outline/shadow), colors and an optional solid background. On
+  Windows a live sample shows them before you apply. The Custom preset is stored separately
+  and survives trying a built-in one.
+- **Timed lines** and **Untimed lines** (1–12 including the current one), **Font size** and
+  **Vertical position**. Long lyrics can wrap; many lines reduce the largest font size.
+- **Countdown in gaps**: the shortest pause, 3 to 10 seconds, that shows a countdown.
+- **Highlight the whole line at once** instead of progressively.
+- **Show artist and title** above the lyrics.
+- **Follow volume faders, not the video crossfader** to decide which deck is shown.
+- **Tag songs with lyrics in User 1**: adds `#sylt` for synchronized or `# - uslt` for plain
+  lyrics after they have been loaded, replaces the older `#lrc` marker and keeps unrelated
+  User 1 content.
+- **Record timing**: each **Next line** stamps plain lyrics with the current time; the result
+  is written to the MP3 after the track has been unloaded from all decks.
 
 `User 1` is stored in the VirtualDJ database, not in the MP3. DJ Music Manager writes
 the standard ID3 `Grouping` field for the portable markers `Lyrics: Synced` and
@@ -174,6 +177,22 @@ lyrics display.
 
 On macOS, locally signed plugins may need to be allowed once; see `INSTALL.txt`. Each macOS
 package contains universal LRC Master, LRC Deck and LRC BlackOut `.bundle` plugins.
+
+## Keyboard shortcuts
+
+Plain (untimed) lyrics are moved by hand, which is easiest from the keyboard when the video
+is full screen. In VirtualDJ open Settings > Controllers > Keyboard, add a key and use one
+of these actions (LRC Master must be active on the master):
+
+```text
+deck master effect_button 'LRCMaster' 2
+deck master effect_button 'LRCMaster' 3
+```
+
+2 is **Next line** and 3 is **Previous line**, counting the buttons in the order of the
+effect's panel. To check a number in your version of VirtualDJ, put
+`deck master get_effect_button_name 'LRCMaster' 2` on a custom button's text. Keys work only
+while VirtualDJ has the keyboard focus.
 
 ## VirtualDJScript helpers
 

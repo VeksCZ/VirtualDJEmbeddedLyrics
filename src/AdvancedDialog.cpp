@@ -19,9 +19,9 @@ constexpr int kReadColor = 106;
 constexpr int kBackgroundEnabled = 107;
 constexpr int kBackgroundColor = 108;
 constexpr int kPreview = 109;
-constexpr int kTimedLines = 110, kUntimedLines = 111, kSize = 112, kPosition = 113;
+constexpr int kTimedLines = 110, kUntimedLines = 111, kSize = 112, kPosition = 113, kCountdownGap = 114;
 constexpr int kPreviewMode = 116;
-constexpr int kUpfaders = 117, kAutoTag = 118, kRecord = 119;
+constexpr int kUpfaders = 117, kAutoTag = 118, kRecord = 119, kWholeLine = 120, kShowHeading = 121;
 
 void AddSlider(HWND window, const wchar_t* label, int id, int y, int low, int high, int value, int x = 390) {
     CreateWindowW(L"STATIC", label, WS_CHILD | WS_VISIBLE, x, y, 120, 22,
@@ -39,10 +39,11 @@ void AddSlider(HWND window, const wchar_t* label, int id, int y, int low, int hi
 int Slider(HWND window, int id) { return static_cast<int>(SendDlgItemMessageW(window, id, TBM_GETPOS, 0, 0)); }
 
 void UpdateSliderLabels(HWND window) {
-    for (int id : {kTimedLines, kUntimedLines, kSize, kPosition}) {
+    for (int id : {kTimedLines, kUntimedLines, kSize, kPosition, kCountdownGap}) {
         int value = Slider(window, id);
         auto text = std::to_wstring(value);
         if (id == kSize || id == kPosition) text += L"%";
+        if (id == kCountdownGap) text += L" s";
         SetDlgItemTextW(window, id + 100, text.c_str());
     }
     InvalidateRect(GetDlgItem(window, kPreview), nullptr, FALSE);
@@ -69,6 +70,7 @@ struct DialogState {
     bool accepted{};
     bool finished{};
     HWND owner{};
+    HFONT font{};
 };
 
 HWND AddControl(HWND parent, const wchar_t* type, const wchar_t* text, DWORD style,
@@ -114,6 +116,9 @@ AdvancedAppearanceSettings ReadSelections(HWND window) {
     value.verticalPercent = Slider(window, kPosition);
     value.useUpfaders = IsDlgButtonChecked(window, kUpfaders) == BST_CHECKED;
     value.autoTag = IsDlgButtonChecked(window, kAutoTag) == BST_CHECKED;
+    value.wholeLine = IsDlgButtonChecked(window, kWholeLine) == BST_CHECKED;
+    value.showHeading = IsDlgButtonChecked(window, kShowHeading) == BST_CHECKED;
+    value.countdownGapSeconds = Slider(window, kCountdownGap);
     value.recordTiming = IsDlgButtonChecked(window, kRecord) == BST_CHECKED;
     return value;
 }
@@ -182,7 +187,7 @@ void DrawPreview(HWND window, const DRAWITEMSTRUCT& item) {
 
     // Mirrors DrawHeadingBanner's sizing/position (TextTexture::UpdateBanner) so the preview
     // matches what the "Artist - Title" banner actually looks like on screen.
-    {
+    if (value.showHeading) {
         const std::wstring heading = L"Artist - Title";
         const int headingSize = std::clamp(static_cast<int>(area.bottom - area.top) / 10, 14, 60);
         HFONT headingFont = CreateFontW(-headingSize, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
@@ -253,7 +258,7 @@ void DrawPreview(HWND window, const DRAWITEMSTRUCT& item) {
         DrawTextW(item.hDC, text.c_str(), -1, &line, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         if (timed && index == active) {
             const auto elapsed = static_cast<long long>(GetTickCount64() % 4000);
-            const float progress = LyricHighlightProgress(elapsed, 0, 3000, false);
+            const float progress = LyricHighlightProgress(elapsed, 0, 3000, value.wholeLine);
             SIZE extent{};
             GetTextExtentPoint32W(item.hDC, text.c_str(), static_cast<int>(text.size()), &extent);
             const int left = (line.left + line.right - extent.cx) / 2;
@@ -280,19 +285,19 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_CREATE: {
         AddControl(window, L"STATIC", L"Preset", 0, 16, 17, 92, 20);
         AddControl(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 116, 14, 246, 180, kPreset);
-        AddControl(window, L"BUTTON", L"Typography", BS_GROUPBOX, 12, 48, 354, 112);
+        AddControl(window, L"BUTTON", L"Font", BS_GROUPBOX, 12, 48, 354, 112);
         AddControl(window, L"STATIC", L"Font", 0, 28, 73, 82, 20);
         AddControl(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 116, 70, 232, 160, kFont);
-        AddControl(window, L"STATIC", L"Backdrop", 0, 28, 102, 82, 20);
+        AddControl(window, L"STATIC", L"Text edge", 0, 28, 102, 82, 20);
         AddControl(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 116, 99, 232, 120, kBackdrop);
-        AddControl(window, L"STATIC", L"Strength", 0, 28, 131, 82, 20);
+        AddControl(window, L"STATIC", L"Edge width", 0, 28, 131, 82, 20);
         AddControl(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 116, 128, 232, 120, kStrength);
         AddControl(window, L"BUTTON", L"Colors", BS_GROUPBOX, 12, 168, 354, 112);
         AddControl(window, L"STATIC", L"Text", 0, 28, 193, 82, 20);
         AddControl(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | WS_TABSTOP, 116, 190, 232, 190, kTextColor);
         AddControl(window, L"STATIC", L"Highlight", 0, 28, 222, 82, 20);
         AddControl(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | WS_TABSTOP, 116, 219, 232, 190, kHighlightColor);
-        AddControl(window, L"STATIC", L"Read", 0, 28, 251, 82, 20);
+        AddControl(window, L"STATIC", L"Sung lines", 0, 28, 251, 82, 20);
         AddControl(window, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | WS_TABSTOP, 116, 248, 232, 190, kReadColor);
         AddControl(window, L"BUTTON", L"Background", BS_GROUPBOX, 12, 288, 354, 82);
         AddControl(window, L"BUTTON", L"Use solid background", BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -311,13 +316,20 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         AddSlider(window, L"Untimed lines", kUntimedLines, 368, 1, 12, state->working.untimedLines);
         AddSlider(window, L"Font size", kSize, 406, 50, 200, state->working.fontPercent);
         AddSlider(window, L"Vertical position", kPosition, 444, 10, 90, state->working.verticalPercent);
-        AddControl(window, L"BUTTON", L"Playback options", BS_GROUPBOX, 12, 386, 354, 155);
-        AddControl(window, L"BUTTON", L"Follow audio upfaders", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 411, 324, 26, kUpfaders);
-        AddControl(window, L"BUTTON", L"Add #sylt / # - uslt to User 1", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 450, 324, 26, kAutoTag);
-        AddControl(window, L"BUTTON", L"Record timing to embedded tags", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 489, 324, 26, kRecord);
-        CheckDlgButton(window, kUpfaders, state->working.useUpfaders ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(window, kAutoTag, state->working.autoTag ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(window, kRecord, state->working.recordTiming ? BST_CHECKED : BST_UNCHECKED);
+        AddSlider(window, L"Countdown in gaps", kCountdownGap, 482, 3, 10, state->working.countdownGapSeconds);
+        AddControl(window, L"BUTTON", L"Options", BS_GROUPBOX, 12, 380, 354, 164);
+        const struct { const wchar_t* text; int id; bool checked; } options[] = {
+            {L"Highlight the whole line at once", kWholeLine, state->working.wholeLine},
+            {L"Show artist and title", kShowHeading, state->working.showHeading},
+            {L"Follow volume faders, not the video crossfader", kUpfaders, state->working.useUpfaders},
+            {L"Tag songs with lyrics in User 1 (#sylt / # - uslt)", kAutoTag, state->working.autoTag},
+            {L"Record timing: Next line stamps plain lyrics", kRecord, state->working.recordTiming}};
+        int optionY = 402;
+        for (const auto& option : options) {
+            AddControl(window, L"BUTTON", option.text, BS_AUTOCHECKBOX | WS_TABSTOP, 28, optionY, 330, 24, option.id);
+            CheckDlgButton(window, option.id, option.checked ? BST_CHECKED : BST_UNCHECKED);
+            optionY += 27;
+        }
         UpdateSliderLabels(window);
         const wchar_t* presets[] = {L"Default", L"Photos", L"Clean", L"Custom"};
         FillCombo(window, kPreset, presets, 4, MatchingPreset(state->working));
@@ -330,6 +342,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         CheckDlgButton(window, kBackgroundEnabled,
                        state->working.backgroundEnabled ? BST_CHECKED : BST_UNCHECKED);
         FillBackgroundCombo(window, state->working.backgroundColor);
+        if (state->font)
+            EnumChildWindows(window, [](HWND child, LPARAM font) -> BOOL {
+                SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(font), TRUE);
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(state->font));
         SetTimer(window, 1, 50, nullptr);
         return 0;
     }
@@ -410,12 +427,18 @@ bool ShowAdvancedAppearanceDialog(HWND owner, AdvancedAppearanceSettings& settin
     windowClass.lpszClassName = kWindowClass;
     RegisterClassExW(&windowClass);
 
-    DialogState state{settings, customSettings, false, false, owner};
+    NONCLIENTMETRICSW metrics{sizeof(metrics)};
+    HFONT font = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)
+        ? CreateFontIndirectW(&metrics.lfMessageFont) : nullptr;
+    DialogState state{settings, customSettings, false, false, owner, font};
     HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, kWindowClass, L"LRC Advanced settings",
                                   WS_CAPTION | WS_SYSMENU | WS_POPUP,
                                   CW_USEDEFAULT, CW_USEDEFAULT, 780, 634,
                                   owner, nullptr, GetModuleHandleW(nullptr), &state);
-    if (!window) return false;
+    if (!window) {
+        if (font) DeleteObject(font);
+        return false;
+    }
     RECT bounds{}; GetWindowRect(window, &bounds);
     RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const int x = work.left + (work.right - work.left - (bounds.right - bounds.left)) / 2;
@@ -428,6 +451,7 @@ bool ShowAdvancedAppearanceDialog(HWND owner, AdvancedAppearanceSettings& settin
         if (!IsDialogMessageW(window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
     }
     if (owner) { EnableWindow(owner, TRUE); SetActiveWindow(owner); }
+    if (font) DeleteObject(font);
     if (state.accepted) {
         settings = state.working;
         customSettings = state.custom;
