@@ -12,10 +12,10 @@ master video output. The project provides two video overlays for Windows and mac
 
 The plugin is a separate, small download. There are two ways to install it.
 
-**With DJ Music Manager (recommended).** Open the **VirtualDJ** tab and press **LRC plugin**. It
-downloads the latest release for your system (Windows, macOS Apple Silicon or macOS Intel),
-keeps a backup of replaced files and installs everything in the right folders. VirtualDJ must be
-closed. Start VirtualDJ again afterwards.
+**With DJ Music Manager (recommended, Windows only).** [Download it](https://github.com/VeksCZ/DJMusicManager-Download/releases/latest),
+open the **VirtualDJ** tab and press **LRC plugin**. It downloads the latest release of the
+plugin, keeps a backup of replaced files and installs everything in the right folders. VirtualDJ
+must be closed. Start VirtualDJ again afterwards. On macOS install the plugin by hand.
 
 **By hand.**
 
@@ -160,7 +160,8 @@ The plugin package contains the plugins and **LrcHelper**, a small windowless pr
 plugins start to save tags and to search lyrics online. It includes its own runtime, so no system
 Python is needed.
 
-The tools around the lyrics are part of **DJ Music Manager**, which is a separate program:
+The tools around the lyrics are part of
+[**DJ Music Manager**](https://github.com/VeksCZ/DJMusicManager-Download/releases/latest), which is a separate program:
 
 - downloading lyrics (TIDAL first, then LRCLIB; LRCLIB synchronized lyrics are preferred over
   plain ones) with a preview, and lyrics overview of a folder;
@@ -170,7 +171,7 @@ The tools around the lyrics are part of **DJ Music Manager**, which is a separat
 - installing and updating this plugin, and mirroring folders into VirtualDJ MyLists;
 - on startup it warns when the plugin logged a serious fault (`[FAULT]` in the plugin log).
 
-DJ Music Manager runs on Windows and macOS. The plugin works without it.
+The public DJ Music Manager is for Windows only. The plugin works without it.
 
 Python is required only by the Windows plugin's optional **Record timing** helper, not by normal
 lyrics display.

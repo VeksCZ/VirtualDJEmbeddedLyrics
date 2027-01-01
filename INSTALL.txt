@@ -1,9 +1,10 @@
 LRC Lyrics for VirtualDJ - manual installation
 ==============================================
 
-The easiest way is DJ Music Manager (VirtualDJ tab, button "LRC plugin"): it downloads the
-latest release for your system, backs up replaced files and installs them in the right
-folders. Use this guide only if you do not use DJ Music Manager.
+On Windows the easiest way is DJ Music Manager (VirtualDJ tab, button "LRC plugin"): it
+downloads the latest release, backs up replaced files and installs them in the right folders.
+Download: https://github.com/VeksCZ/DJMusicManager-Download/releases/latest
+Use this guide on macOS, or if you do not use DJ Music Manager.
 
 1. Close VirtualDJ completely.
 2. Extract this ZIP. Everything to copy is in the "Plugins" folder next to this file.
