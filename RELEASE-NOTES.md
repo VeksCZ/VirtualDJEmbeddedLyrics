@@ -1,6 +1,6 @@
 # LRC Lyrics for VirtualDJ
 
-## Changes
+## 0.4.7
 
 - **Simpler effect panel.** Button labels are now short enough to read: **Edit lyrics**, **Next line**, **Previous line**, **Advanced**, **Lyrics earlier**, **Lyrics later**, **Save timing** (was Save offset). **Whole line**, **Countdown gap** and **Show name** moved to **Advanced** and keep their values. **Start here** is gone: press **Edit lyrics** when the vocals begin and use *Shift timing*.
 - **Advanced** uses the normal Windows font and clearer names.
